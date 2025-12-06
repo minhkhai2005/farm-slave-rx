@@ -56,20 +56,19 @@ TIM_HandleTypeDef htim3;
 /* USER CODE BEGIN PV */
 nrf24l01_device radio_slave = {
 };
-uint8_t rx_payload[1];
-uint8_t tx_payload[13];
+uint8_t rx_payload[MASTER_PACKET_SIZE];
+uint8_t tx_payload[SLAVE_PACKET_SIZE];
 uint8_t rx_data_ready = 0;  // new data available in rx fifo flag, set when receive new packet,
-                            // clear after reading rx fifo.
 uint8_t tx_data_sent = 0;
 uint8_t max_retransmit = 0;
-volatile uint8_t refresh = 0;        // refresh flag set after every 1 second period.
 uint8_t command = 0;
-SensorPacket Sensor; //Packet to write ackpayload
-ControlPacket Control;
 float humidity = 0;
 float temperature = 0;
 volatile uint16_t moisture = 0;
 uint8_t motor_status = 0;
+slave slave1;
+slave_packet s_pkt;
+master_packet m_pkt;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -84,6 +83,11 @@ static void MX_TIM3_Init(void);
 /* USER CODE BEGIN PFP */
 void new_control_packet_handler();
 void read_sensor_values();
+void slave_get_status();
+void slave_motor(motor_param param);
+void slave_measure();
+
+
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -133,7 +137,7 @@ int main(void)
   radio_slave.primary_rx = 1;
   radio_slave.auto_retransmit_delay = nrf24l01_auto_retransmit_delay_4000us;
   radio_slave.auto_retransmit_count = nrf24l01_auto_retransmit_count_15;
-  radio_slave.data_pipe[0].nrf24l01_data_pipe_payload_width = 13;
+  radio_slave.data_pipe[0].nrf24l01_data_pipe_payload_width = SLAVE_PACKET_SIZE;
   radio_slave.spi = &hspi1;
   radio_slave.ce_port = GPIOA;
   radio_slave.ce_pin = GPIO_PIN_2;
@@ -157,8 +161,9 @@ int main(void)
   /* initialize pump */
   Pump_Init(GPIOA, PUMP_PIN1_Pin, PUMP_PIN2_Pin);
 
-  /* start 1 sec period timer (timer 3) */
-  HAL_TIM_Base_Start_IT(&htim3);
+  /* initialize slave device */
+  slave_init(&slave1, slave_get_status, slave_motor, slave_measure);
+  slave_get_status();
 
   read_sensor_values();
 
@@ -180,17 +185,6 @@ int main(void)
     if (rx_data_ready) {
       // call new packet hanlder function here...
       new_control_packet_handler();
-    }
-
-    if (refresh){
-      // refresh sensor values...
-      read_sensor_values();
-      nrf24l01_flush_tx(&radio_slave);
-      // write ack payload...
-      Protocol_Assemble_Sensor_Packet(&Sensor, temperature, humidity, (float)moisture / 4095, motor_status);
-      serialize_sensor_packet(&Sensor, tx_payload);
-      nrf24l01_write_ack_payload(&radio_slave, tx_payload, 0, 13);
-      refresh = 0;
     }
   }
   /* USER CODE END 3 */
@@ -525,15 +519,21 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin){
   if(GPIO_Pin == NRF24L01_IRQ_Pin){
     static uint8_t status = 0;
     nrf24l01_read_register(&radio_slave, STATUS, &status, 1);
+
     if(READ_BIT(status, RX_DR)){
-      rx_data_ready = 1;
       nrf24l01_read_rx_payload(&radio_slave, rx_payload, 1);
       nrf24l01_clear_interrupt_flag(&radio_slave, nrf24l01_irq_rx_data_ready);
+      if (slave1.status == processing){
+        slave_get_status();
+      }
+      else rx_data_ready = 1;
     }
+
     if (READ_BIT(status, TX_DS)){
       tx_data_sent = 1;
       nrf24l01_clear_interrupt_flag(&radio_slave, nrf24l01_irq_tx_data_sent);
     }
+
     if (READ_BIT(status, MAX_RT)){
       max_retransmit = 1;
       nrf24l01_clear_interrupt_flag(&radio_slave, nrf24l01_maximum_retransmitted);
@@ -544,42 +544,70 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin){
   nrf24l01_listen(&radio_slave);
 }
 
+void slave_get_status(){
+  s_pkt.status = slave1.status;
+  serialize_slave_packet(&s_pkt, tx_payload);
+  nrf24l01_write_ack_payload(&radio_slave, tx_payload, 0 , SLAVE_PACKET_SIZE);
+}
+
+void slave_motor(motor_param param){
+  slave1.status = processing;
+  s_pkt.status = slave1.status;
+  serialize_slave_packet(&s_pkt, tx_payload);
+  nrf24l01_write_ack_payload(&radio_slave, tx_payload, 0 , SLAVE_PACKET_SIZE);
+
+  if (param == motor_off){
+    // todo: turn off motor routine
+    slave1.status = success;
+  }
+  else if (param == motor_on){
+    // todo: turn on motor rountine
+    slave1.status = success;
+  }
+  else {
+    slave1.status = error;
+  }
+  s_pkt.status = slave1.status;
+  serialize_slave_packet(&s_pkt, tx_payload);
+  nrf24l01_write_ack_payload(&radio_slave, tx_payload, 0 , SLAVE_PACKET_SIZE);
+}
+
+void slave_measure(){
+  slave1.status = processing;
+  s_pkt.status = slave1.status;
+  serialize_slave_packet(&s_pkt, tx_payload);
+  nrf24l01_write_ack_payload(&radio_slave, tx_payload, 0 , SLAVE_PACKET_SIZE);
+  read_sensor_values();
+  slave1.status = success;
+  assemble_slave_packet(&s_pkt, slave1.status, temperature, humidity, moisture, motor_status);
+  serialize_slave_packet(&s_pkt, tx_payload);
+  nrf24l01_write_ack_payload(&radio_slave, tx_payload, 0 ,SLAVE_PACKET_SIZE);
+}
+
 void new_control_packet_handler(){
-  deserialize_control_packet(rx_payload, &Control) ;
-  switch (Control.command)
-  {
-    case 0x00:
-      Pump_On();
-      motor_status = 1;
-      Protocol_Assemble_Sensor_Packet(&Sensor, temperature, humidity, (float)moisture/4095.0, motor_status);
-      serialize_sensor_packet(&Sensor, tx_payload);
-      nrf24l01_write_ack_payload(&radio_slave, tx_payload, 0, 13);
-      HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_RESET);
+  deserialize_master_packet(&m_pkt, rx_payload);
+  switch (m_pkt.cmd) {
+    case get_status:
+      slave1.get_status_handler();
       break;
-    case 0x01:
-      Pump_Off();
-      motor_status = 0;
-      Protocol_Assemble_Sensor_Packet(&Sensor, temperature, humidity, (float)moisture/4095.0, motor_status);
-      serialize_sensor_packet(&Sensor, tx_payload);
-      nrf24l01_write_ack_payload(&radio_slave, tx_payload, 0, 13);
-      HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_SET);
+    case motor:
+      slave1.motor_handler(m_pkt.param);
       break;
-    case 0x02:
-      Protocol_Assemble_Sensor_Packet(&Sensor, temperature, humidity, (float)moisture/4095.0, motor_status);
-      serialize_sensor_packet(&Sensor, tx_payload);
-      nrf24l01_write_ack_payload(&radio_slave, tx_payload, 0, 32);
+    case measure:
+      slave1.measure_handler();
       break;
     default:
+      s_pkt.status = slave1.status;
+      serialize_slave_packet(&s_pkt, tx_payload);
+      nrf24l01_write_ack_payload(&radio_slave, tx_payload, 0, SLAVE_PACKET_SIZE);
       break;
   }
-
+  slave1.status = idle;
   rx_data_ready = 0;
 }
 
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim){
-  if (htim->Instance == htim3.Instance){
-    refresh = 1;
-  }
+
 }
 
 void read_sensor_values(){
@@ -589,7 +617,6 @@ void read_sensor_values(){
   }
   HAL_ADC_Stop(&hadc1);
   AHT20_Measure(&humidity, &temperature);
-  Protocol_Assemble_Sensor_Packet(&Sensor, temperature, humidity, (float)moisture / 4095.0, motor_status);
 }
 /* USER CODE END 4 */
 
