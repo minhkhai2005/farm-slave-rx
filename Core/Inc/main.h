@@ -59,6 +59,9 @@ void Error_Handler(void);
 /* Private defines -----------------------------------------------------------*/
 #define LED_Pin GPIO_PIN_13
 #define LED_GPIO_Port GPIOC
+#define FLOW_PULSE_Pin GPIO_PIN_0
+#define FLOW_PULSE_GPIO_Port GPIOA
+#define FLOW_PULSE_EXTI_IRQn EXTI0_IRQn
 #define NRF24L01_CE_Pin GPIO_PIN_2
 #define NRF24L01_CE_GPIO_Port GPIOA
 #define NRF24L01_IRQ_Pin GPIO_PIN_3

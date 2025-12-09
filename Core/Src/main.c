@@ -58,6 +58,7 @@ nrf24l01_device radio_slave = {
 };
 uint8_t rx_payload[MASTER_PACKET_SIZE];
 uint8_t tx_payload[SLAVE_PACKET_SIZE];
+uint8_t omitted_payload[MASTER_PACKET_SIZE];
 uint8_t rx_data_ready = 0;  // new data available in rx fifo flag, set when receive new packet,
 uint8_t tx_data_sent = 0;
 uint8_t max_retransmit = 0;
@@ -69,6 +70,7 @@ uint8_t motor_status = 0;
 slave slave1;
 slave_packet s_pkt;
 master_packet m_pkt;
+uint32_t flow_count = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -81,9 +83,9 @@ static void MX_ADC1_Init(void);
 static void MX_I2C1_Init(void);
 static void MX_TIM3_Init(void);
 /* USER CODE BEGIN PFP */
-void new_control_packet_handler();
+void request_handler();
 void read_sensor_values();
-void slave_get_status();
+void update_slave_ack_payload();
 void slave_motor(motor_param param);
 void slave_measure();
 
@@ -161,14 +163,21 @@ int main(void)
   /* initialize pump */
   Pump_Init(GPIOA, PUMP_PIN1_Pin, PUMP_PIN2_Pin);
 
-  /* initialize slave device */
-  slave_init(&slave1, slave_get_status, slave_motor, slave_measure);
-  slave_get_status();
-
   read_sensor_values();
+
+  /* initialize slave device */
+  slave_init(&slave1, update_slave_ack_payload, slave_motor, slave_measure);
+  update_slave_ack_payload();
 
   /* nrf24l01 start listening */
   nrf24l01_listen(&radio_slave);
+
+  /* debug */
+//  uint8_t fifo_status = 0;
+//  nrf24l01_read_register(&radio_slave, FIFO_STATUS, &fifo_status, 1);
+  HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_SET)  ;
+  /* debug */
+
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -183,8 +192,15 @@ int main(void)
     /* flags poiling sequence */
 
     if (rx_data_ready) {
+      nrf24l01_read_rx_payload(&radio_slave, rx_payload, MASTER_PACKET_SIZE);
+      deserialize_master_packet(&m_pkt, rx_payload);
+
       // call new packet hanlder function here...
-      new_control_packet_handler();
+      if (slave1.status != processing){
+        request_handler();
+        nrf24l01_flush_rx(&radio_slave);
+        rx_data_ready = 0; // Reset cờ báo có dữ liệu vì ta vừa xóa sạch rồi
+      }
     }
   }
   /* USER CODE END 3 */
@@ -419,9 +435,9 @@ static void MX_TIM3_Init(void)
 
   /* USER CODE END TIM3_Init 1 */
   htim3.Instance = TIM3;
-  htim3.Init.Prescaler = 62499;
+  htim3.Init.Prescaler = 5543;
   htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim3.Init.Period = 1151;
+  htim3.Init.Period = 64934;
   htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
   if (HAL_TIM_Base_Init(&htim3) != HAL_OK)
@@ -492,6 +508,12 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(LED_GPIO_Port, &GPIO_InitStruct);
 
+  /*Configure GPIO pin : FLOW_PULSE_Pin */
+  GPIO_InitStruct.Pin = FLOW_PULSE_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  HAL_GPIO_Init(FLOW_PULSE_GPIO_Port, &GPIO_InitStruct);
+
   /*Configure GPIO pins : NRF24L01_CE_Pin NRF24L01_CSN_Pin PUMP_PIN2_Pin PUMP_PIN1_Pin */
   GPIO_InitStruct.Pin = NRF24L01_CE_Pin|NRF24L01_CSN_Pin|PUMP_PIN2_Pin|PUMP_PIN1_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
@@ -506,6 +528,9 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(NRF24L01_IRQ_GPIO_Port, &GPIO_InitStruct);
 
   /* EXTI interrupt init*/
+  HAL_NVIC_SetPriority(EXTI0_IRQn, 2, 0);
+  HAL_NVIC_EnableIRQ(EXTI0_IRQn);
+
   HAL_NVIC_SetPriority(EXTI3_IRQn, 1, 0);
   HAL_NVIC_EnableIRQ(EXTI3_IRQn);
 
@@ -521,12 +546,13 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin){
     nrf24l01_read_register(&radio_slave, STATUS, &status, 1);
 
     if(READ_BIT(status, RX_DR)){
-      nrf24l01_read_rx_payload(&radio_slave, rx_payload, 1);
       nrf24l01_clear_interrupt_flag(&radio_slave, nrf24l01_irq_rx_data_ready);
       if (slave1.status == processing){
-        slave_get_status();
+        rx_data_ready = 1;
+        nrf24l01_flush_rx(&radio_slave);
       }
-      else rx_data_ready = 1;
+      else
+        rx_data_ready = 1;
     }
 
     if (READ_BIT(status, TX_DS)){
@@ -538,54 +564,76 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin){
       max_retransmit = 1;
       nrf24l01_clear_interrupt_flag(&radio_slave, nrf24l01_maximum_retransmitted);
     }
+    nrf24l01_listen(&radio_slave);
   }
 
-
-  nrf24l01_listen(&radio_slave);
+  if (GPIO_Pin == FLOW_PULSE_Pin){
+    flow_count += 1;
+    __HAL_TIM_SET_COUNTER(&htim3, 0);
+  }
 }
 
-void slave_get_status(){
-  s_pkt.status = slave1.status;
+void update_slave_ack_payload(){
+  nrf24l01_flush_tx(&radio_slave);
+  assemble_slave_packet(&s_pkt, slave1.status, temperature, humidity, moisture/4095.0 * 100, motor_status);
   serialize_slave_packet(&s_pkt, tx_payload);
   nrf24l01_write_ack_payload(&radio_slave, tx_payload, 0 , SLAVE_PACKET_SIZE);
 }
 
 void slave_motor(motor_param param){
   slave1.status = processing;
-  s_pkt.status = slave1.status;
-  serialize_slave_packet(&s_pkt, tx_payload);
-  nrf24l01_write_ack_payload(&radio_slave, tx_payload, 0 , SLAVE_PACKET_SIZE);
+  update_slave_ack_payload();
 
   if (param == motor_off){
     // todo: turn off motor routine
+    HAL_TIM_Base_Stop_IT(&htim3);
+    Pump_Off();
+    motor_status = 0;
+    HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_SET);
     slave1.status = success;
+    update_slave_ack_payload();
   }
   else if (param == motor_on){
-    // todo: turn on motor rountine
+    // todo: turn on motor routine
+    htim3.Instance->CNT = 0;
+    Pump_On();
+    uint32_t a = flow_count;
+    uint32_t tick = HAL_GetTick();
+    while (flow_count - a < 10){
+      if (HAL_GetTick() - tick > 9999) {
+        slave1.status = error;
+        update_slave_ack_payload();
+        motor_status = 0;
+        Pump_Off();
+        return;
+      }
+    };
+    motor_status = 1;
+    HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_RESET);
     slave1.status = success;
+    update_slave_ack_payload();
+    HAL_TIM_Base_Start_IT(&htim3);
   }
   else {
     slave1.status = error;
+    update_slave_ack_payload();
   }
-  s_pkt.status = slave1.status;
-  serialize_slave_packet(&s_pkt, tx_payload);
-  nrf24l01_write_ack_payload(&radio_slave, tx_payload, 0 , SLAVE_PACKET_SIZE);
 }
 
 void slave_measure(){
+  // the slave enter processing state
   slave1.status = processing;
-  s_pkt.status = slave1.status;
-  serialize_slave_packet(&s_pkt, tx_payload);
-  nrf24l01_write_ack_payload(&radio_slave, tx_payload, 0 , SLAVE_PACKET_SIZE);
+  update_slave_ack_payload();
+
+  // simulate reading sensors data
+//  HAL_Delay(500);
   read_sensor_values();
+
   slave1.status = success;
-  assemble_slave_packet(&s_pkt, slave1.status, temperature, humidity, moisture, motor_status);
-  serialize_slave_packet(&s_pkt, tx_payload);
-  nrf24l01_write_ack_payload(&radio_slave, tx_payload, 0 ,SLAVE_PACKET_SIZE);
+  update_slave_ack_payload();
 }
 
-void new_control_packet_handler(){
-  deserialize_master_packet(&m_pkt, rx_payload);
+void request_handler(){
   switch (m_pkt.cmd) {
     case get_status:
       slave1.get_status_handler();
@@ -597,17 +645,16 @@ void new_control_packet_handler(){
       slave1.measure_handler();
       break;
     default:
-      s_pkt.status = slave1.status;
-      serialize_slave_packet(&s_pkt, tx_payload);
-      nrf24l01_write_ack_payload(&radio_slave, tx_payload, 0, SLAVE_PACKET_SIZE);
+      update_slave_ack_payload();
       break;
   }
-  slave1.status = idle;
-  rx_data_ready = 0;
 }
 
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim){
-
+  if (htim->Instance == htim3.Instance && motor_status == 1){
+    slave1.status = error;
+    update_slave_ack_payload();
+  }
 }
 
 void read_sensor_values(){
