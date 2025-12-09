@@ -585,7 +585,6 @@ void slave_motor(motor_param param){
   update_slave_ack_payload();
 
   if (param == motor_off){
-    // todo: turn off motor routine
     HAL_TIM_Base_Stop_IT(&htim3);
     Pump_Off();
     motor_status = 0;
@@ -594,7 +593,6 @@ void slave_motor(motor_param param){
     update_slave_ack_payload();
   }
   else if (param == motor_on){
-    // todo: turn on motor routine
     htim3.Instance->CNT = 0;
     Pump_On();
     uint32_t a = flow_count;
